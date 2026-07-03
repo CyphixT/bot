@@ -1,0 +1,1298 @@
+"""
+Highrise Music Request Bot — Zeno.fm Live Streaming
+Fill in the CONFIG section below, then run on Replit.
+
+Commands:
+  !play <song>       — request a song (goes to live queue)
+  !queue / !q        — show live queue
+  !np                — current track
+  !skip              — skip current track (mod only)
+  !clear             — clear live queue (mod only)
+  !addpl <song>      — add a song to the persistent DJ playlist
+  !addpl             — add the currently playing track to the DJ playlist
+  !djlist            — show the DJ playlist
+  !removepl <num>    — remove a track from DJ playlist (mod only)
+  !autodj on|off      — toggle 24/7 DJ playlist fallback (mod only)
+  !emote <name>       — make the bot perform an emote
+  !emotes             — list available emote names
+  !loop <name>        — repeat an emote endlessly until stopped (mod only)
+  !loop off           — stop the current emote loop (mod only)
+  !setroom <room_id>  — move the bot to another room (OWNER only)
+  !bot / !setbot [user] — bring the bot to you (or the named user) (mod only)
+  !addowner <user>    — grant owner permissions (OWNER only)
+  !removeowner <user> — revoke owner permissions (OWNER only)
+  !addmod <user>      — grant moderator permissions (OWNER only)
+  !removemod <user>   — revoke moderator permissions (OWNER only)
+  !help              — list commands
+"""
+
+import asyncio
+import json
+import os
+import signal
+import sys
+from asyncio import run as arun
+from collections import deque
+from dataclasses import dataclass, asdict
+from typing import Optional
+
+import yt_dlp
+from highrise import BaseBot, User
+from highrise.__main__ import BotDefinition, main
+
+# ============================================================
+#  HIGHRISE CREDENTIALS  (set these in Replit Secrets)
+# ============================================================
+ROOM_ID   = os.environ.get("HIGHRISE_ROOM_ID", "")
+API_TOKEN = os.environ.get("HIGHRISE_API_TOKEN", "")
+
+# ============================================================
+#  ZENO.FM BROADCAST SETTINGS  (set these in Replit Secrets)
+#  tools.zeno.fm → your station → Broadcast Settings
+# ============================================================
+ZENO_HOST     = os.environ.get("ZENO_HOST", "")
+ZENO_PORT     = 80
+ZENO_MOUNT    = os.environ.get("ZENO_MOUNT", "")
+ZENO_PASSWORD = os.environ.get("ZENO_PASSWORD", "")
+
+# ============================================================
+#  OPTIONAL
+# ============================================================
+MODERATOR_USERNAMES: set[str] = set()   # leave empty = everyone is a mod
+                                         # (this is just the starting/seed list — mods
+                                         # added later with !addmod persist in MODS_FILE)
+OWNER_USERNAMES: set[str] = set()       # REQUIRED for owner-only commands (e.g. !setroom).
+                                         # Add your Highrise username(s) here — left empty
+                                         # means NOBODY can use owner-only commands until
+                                         # you edit this file directly (!addowner needs an
+                                         # existing owner to grant it, chicken-and-egg).
+MAX_QUEUE_SIZE  = 25
+STREAM_BITRATE  = "128k"
+ROOM_FILE       = "active_room.json"
+DJ_PLAYLIST_FILE = "dj_playlist.json"  # persists across restarts
+AUTODJ_FILE     = "autodj_state.json"  # persists 24/7-playlist toggle
+OWNERS_FILE     = "owners.json"        # persists owners added via !addowner
+MODS_FILE       = "moderators.json"    # persists mods added via !addmod
+
+# ============================================================
+#  YOUTUBE COOKIES (fixes "Sign in to confirm you're not a bot")
+#  Paste the full contents of a cookies.txt file into a Replit Secret
+#  named YT_COOKIES and the bot will write it to disk on startup and
+#  use it automatically. See the chat for step-by-step instructions.
+# ============================================================
+YT_COOKIES_FILE = "cookies.txt"
+
+def _setup_yt_cookies() -> None:
+    raw = os.environ.get("YT_COOKIES")
+    if not raw:
+        return
+    try:
+        with open(YT_COOKIES_FILE, "w") as f:
+            f.write(raw)
+        print("[startup] Wrote YouTube cookies from the YT_COOKIES secret.", flush=True)
+    except OSError as exc:
+        print(f"[startup] Couldn't write cookies file: {exc}", flush=True)
+
+_setup_yt_cookies()
+
+# ============================================================
+#  AUTO-RECONNECT
+#  If the bot gets dropped from Highrise (network blip, server
+#  restart, etc.) it will keep retrying forever with backoff
+#  instead of exiting, so it can stay up 24/7.
+# ============================================================
+RECONNECT_MIN_DELAY = 5     # seconds to wait before the first retry
+RECONNECT_MAX_DELAY = 60    # cap how long backoff can grow to
+RECONNECT_RESET_AFTER = 60  # if a session stayed up this long, reset backoff to MIN
+
+# ============================================================
+#  EMOTES
+#  Maps friendly !emote names to Highrise emote IDs.
+#  Note: some emote IDs require the bot's account to own that
+#  item/animation — if one silently fails, check the bot's
+#  inventory or swap in an emote it actually has unlocked.
+# ============================================================
+EMOTES: dict[str, str] = {
+    # --- Idles / rests ---
+    "rest":        "sit-idle-cute",
+    "zombie":      "idle_zombie",
+    "relaxed":     "idle_layingdown2",
+    "attentive":   "idle_layingdown",
+    "sleepy":      "idle-sleep",
+    "pouty":       "idle-sad",
+    "posh":        "idle-posh",
+    "tiredloop":   "idle-loop-tired",
+    "taploop":     "idle-loop-tapdance",
+    "sit":         "idle-loop-sitfloor",
+    "shyloop":     "idle-loop-shy",
+    "bummed":      "idle-loop-sad",
+    "chillin":     "idle-loop-happy",
+    "annoyed":     "idle-loop-annoyed",
+    "aerobics":    "idle-loop-aerobics",
+    "ponder":      "idle-lookup",
+    "heropose":    "idle-hero",
+    "relaxing":    "idle-floorsleeping2",
+    "cozynap":     "idle-floorsleeping",
+    "enthused":    "idle-enthusiastic",
+    "boogieswing": "idle-dance-swinging",
+    "feelthebeat": "idle-dance-headbobbing",
+    "irritated":   "idle-angry",
+
+    # --- Emotes ---
+    "yes":            "emote-yes",
+    "fly":            "emote-wings",
+    "wave":           "emote-wave",
+    "tired":          "emote-tired",
+    "think":          "emote-think",
+    "theatrical":     "emote-theatrical",
+    "tapdance":       "emote-tapdance",
+    "superrun":       "emote-superrun",
+    "superpunch":     "emote-superpunch",
+    "sumo":           "emote-sumo",
+    "thumbsuck":      "emote-suckthumb",
+    "splitsdrop":     "emote-splitsdrop",
+    "snowball":       "emote-snowball",
+    "snowangel":      "emote-snowangel",
+    "shy":            "emote-shy",
+    "secrethandshake":"emote-secrethandshake",
+    "sad":            "emote-sad",
+    "ropepull":       "emote-ropepull",
+    "roll":           "emote-roll",
+    "rofl":           "emote-rofl",
+    "robot":          "emote-robot",
+    "rainbow":        "emote-rainbow",
+    "proposing":      "emote-proposing",
+    "peekaboo":       "emote-peekaboo",
+    "peace":          "emote-peace",
+    "panic":          "emote-panic",
+    "no":             "emote-no",
+    "ninjarun":       "emote-ninjarun",
+    "nightfever":     "emote-nightfever",
+    "monsterfail":    "emote-monster_fail",
+    "model":          "emote-model",
+    "flirtywave":     "emote-lust",
+    "levelup":        "emote-levelup",
+    "amused":         "emote-laughing2",
+    "laugh":          "emote-laughing",
+    "kiss":           "emote-kiss",
+    "superkick":      "emote-kicking",
+    "jump":           "emote-jumpb",
+    "judochop":       "emote-judochop",
+    "jetpack":        "emote-jetpack",
+    "hugyourself":    "emote-hugyourself",
+    "sweating":       "emote-hot",
+    "heroentrance":   "emote-hero",
+    "hello":          "emote-hello",
+    "headball":       "emote-headball",
+    "harlemshake":    "emote-harlemshake",
+    "happy":          "emote-happy",
+    "handstand":      "emote-handstand",
+    "greedy":         "emote-greedy",
+    "graceful":       "emote-graceful",
+    "moonwalk":       "emote-gordonshuffle",
+    "ghostfloat":     "emote-ghost-idle",
+    "gangnam":        "emote-gangnam",
+    "frolic":         "emote-frollicking",
+    "faint":          "emote-fainting",
+    "clumsy":         "emote-fail2",
+    "fall":           "emote-fail1",
+    "facepalm":       "emote-exasperatedb",
+    "exasperated":    "emote-exasperated",
+    "elbowbump":      "emote-elbowbump",
+    "disco":          "emote-disco",
+    "blastoff":       "emote-disappear",
+    "faintdrop":      "emote-deathdrop",
+    "collapse":       "emote-death2",
+    "revival":        "emote-death",
+    "dab":            "emote-dab",
+    "curtsy":         "emote-curtsy",
+    "confusion":      "emote-confused",
+    "cold":           "emote-cold",
+    "charging":       "emote-charging",
+    "bunnyhop":       "emote-bunnyhop",
+    "bow":            "emote-bow",
+    "boo":            "emote-boo",
+    "homerun":        "emote-baseball",
+    "fallingapart":   "emote-apart",
+
+    # --- Reaction emojis ---
+    "thumbsup":   "emoji-thumbsup",
+    "point":      "emoji-there",
+    "sneeze":     "emoji-sneeze",
+    "smirk":      "emoji-smirking",
+    "sick":       "emoji-sick",
+    "gasp":       "emoji-scared",
+    "punch":      "emoji-punch",
+    "pray":       "emoji-pray",
+    "stinky":     "emoji-poop",
+    "naughty":    "emoji-naughty",
+    "mindblown":  "emoji-mind-blown",
+    "lying":      "emoji-lying",
+    "levitate":   "emoji-halo",
+    "fireball":   "emoji-hadoken",
+    "giveup":     "emoji-give-up",
+    "tummyache":  "emoji-gagging",
+    "flex":       "emoji-flex",
+    "stunned":    "emoji-dizzy",
+    "cursing":    "emoji-cursing",
+    "sob":        "emoji-crying",
+    "clap":       "emoji-clapping",
+    "raisetheroof": "emoji-celebrate",
+    "arrogance":  "emoji-arrogance",
+    "angry":      "emoji-angry",
+
+    # --- Dances ---
+    "voguehands":     "dance-voguehands",
+    "savage":         "dance-tiktok8",
+    "dontstartnow":   "dance-tiktok2",
+    "yogaflow":       "dance-spiritual",
+    "smoothwalk":     "dance-smoothwalk",
+    "ringonit":       "dance-singleladies",
+    "shoppingcart":   "dance-shoppingcart",
+    "russian":        "dance-russian",
+    "robotic":        "dance-robotic",
+    "pennywise":      "dance-pennywise",
+    "orangejustice":  "dance-orangejustice",
+    "rockout":        "dance-metal",
+    "karate":         "dance-martial-artist",
+    "dance":          "dance-macarena",
+    "handsup":        "dance-handsup",
+    "floss":          "dance-floss",
+    "duckwalk":       "dance-duckwalk",
+    "breakdance":     "dance-breakdance",
+    "kpop":           "dance-blackpink",
+    "pushups":        "dance-aerobics",
+}
+EMOTE_COOLDOWN_SECONDS = 2
+LOOP_EMOTE_INTERVAL_SECONDS = 5   # how often !loop re-triggers the emote to keep it going
+
+
+# ------------------------------------------------------------------ #
+#  Persistence helpers                                                 #
+# ------------------------------------------------------------------ #
+
+def load_room_id() -> str:
+    try:
+        with open(ROOM_FILE) as f:
+            return json.load(f).get("room_id", ROOM_ID)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return ROOM_ID
+
+def save_room_id(room_id: str) -> None:
+    with open(ROOM_FILE, "w") as f:
+        json.dump({"room_id": room_id}, f)
+
+def load_dj_playlist() -> list:
+    try:
+        with open(DJ_PLAYLIST_FILE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+
+def save_dj_playlist(playlist: list) -> None:
+    with open(DJ_PLAYLIST_FILE, "w") as f:
+        json.dump(playlist, f, indent=2)
+
+def load_autodj_enabled() -> bool:
+    try:
+        with open(AUTODJ_FILE) as f:
+            return bool(json.load(f).get("enabled", True))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return True  # default: DJ playlist fills silence
+
+def save_autodj_enabled(enabled: bool) -> None:
+    with open(AUTODJ_FILE, "w") as f:
+        json.dump({"enabled": enabled}, f)
+
+def load_owners() -> set[str]:
+    try:
+        with open(OWNERS_FILE) as f:
+            return set(json.load(f))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return set()
+
+def save_owners(owners: set[str]) -> None:
+    with open(OWNERS_FILE, "w") as f:
+        json.dump(sorted(owners), f, indent=2)
+
+def load_mods() -> set[str]:
+    try:
+        with open(MODS_FILE) as f:
+            return set(json.load(f))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return set()
+
+def save_mods(mods: set[str]) -> None:
+    with open(MODS_FILE, "w") as f:
+        json.dump(sorted(mods), f, indent=2)
+
+
+# ------------------------------------------------------------------ #
+#  Data model                                                          #
+# ------------------------------------------------------------------ #
+
+@dataclass
+class Track:
+    title: str
+    audio_url: str      # live yt-dlp URL (short-lived, re-fetched for DJ)
+    yt_url: str         # permanent youtube.com link
+    requested_by: str
+
+
+def yt_fetch(query: str) -> Optional[dict]:
+    """Search YouTube and return metadata + a fresh audio stream URL."""
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "format": "bestaudio/best",
+        "default_search": "ytsearch1",
+    }
+    if os.path.exists(YT_COOKIES_FILE):
+        opts["cookiefile"] = YT_COOKIES_FILE
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(query, download=False)
+            entries = info.get("entries") or [info]
+            if not entries:
+                return None
+            e = entries[0]
+            url = e.get("url")
+            if not url:
+                fmts = sorted(
+                    [f for f in e.get("formats", []) if f.get("acodec") != "none"],
+                    key=lambda f: f.get("abr") or 0,
+                    reverse=True,
+                )
+                if not fmts:
+                    return None
+                url = fmts[0]["url"]
+            return {
+                "title": e.get("title", "Unknown"),
+                "audio_url": url,
+                "yt_url": f"https://www.youtube.com/watch?v={e.get('id', '')}",
+            }
+    except Exception as exc:
+        print(f"[yt_fetch] Error: {exc}", flush=True)
+        return None
+
+def yt_refresh_url(yt_url: str) -> Optional[str]:
+    """Re-fetch a fresh audio stream URL from a permanent YouTube URL."""
+    result = yt_fetch(yt_url)
+    return result["audio_url"] if result else None
+
+
+# ------------------------------------------------------------------ #
+#  Chat styling                                                        #
+#  Small helpers so every message the bot sends looks consistent.      #
+#  Highrise chat is plain text (no markdown), so "fancy" here means    #
+#  clean unicode dividers/icons and consistent structure, not markup.  #
+# ------------------------------------------------------------------ #
+
+DIVIDER = "· · · · · · · · · · · ·"
+
+def card(title: str, *lines: str) -> str:
+    """A small titled block, e.g.:
+    ✦ NOW PLAYING ✦
+    · · · · · · · · · · · ·
+    Some Song Title
+    requested by @someone
+    """
+    body = "\n".join(lines)
+    return f"✦ {title} ✦\n{DIVIDER}\n{body}"
+
+def ok(text: str) -> str:
+    return f"✓ {text}"
+
+def err(text: str) -> str:
+    return f"✕ {text}"
+
+def warn(text: str) -> str:
+    return f"⚠ {text}"
+
+
+# ------------------------------------------------------------------ #
+#  Bot                                                                 #
+# ------------------------------------------------------------------ #
+
+class MusicBot(BaseBot):
+
+    def __init__(self):
+        super().__init__()
+        # Live request queue (in-memory, resets on restart)
+        self.queue: deque[Track] = deque()
+        self.now_playing: Optional[Track] = None
+        self._stream_task: Optional[asyncio.Task] = None
+        self._ffmpeg_proc = None
+
+        # Persistent DJ playlist — loaded from file
+        self._dj_playlist: list[dict] = load_dj_playlist()
+        self._dj_index: int = 0          # cycles through DJ playlist
+
+        # Whether the DJ playlist auto-fills silence when no requests are queued
+        self._autodj_enabled: bool = load_autodj_enabled()
+
+        # Simple global cooldown so !emote can't be spammed
+        self._last_emote_at: float = 0.0
+
+        # Continuous !loop <emote> support
+        self._emote_loop_task: Optional[asyncio.Task] = None
+        self._emote_loop_name: Optional[str] = None
+
+        # Owners/mods start from the CONFIG constants, plus anyone added
+        # later via !addowner / !addmod (persisted so it survives restarts)
+        self._owners: set[str] = set(OWNER_USERNAMES) | load_owners()
+        self._mods: set[str] = set(MODERATOR_USERNAMES) | load_mods()
+
+        # For !bot / !setbot — tracks the bot's own user id in the room,
+        # and the last known position of everyone else, so the bot can
+        # be moved to a mod/owner's location on command.
+        self._bot_user_id: Optional[str] = None
+        self._user_positions: dict[str, object] = {}
+
+    # ---------------------------------------------------------------- #
+    #  Lifecycle                                                         #
+    # ---------------------------------------------------------------- #
+
+    async def on_start(self, session_metadata) -> None:
+        room = load_room_id()
+        ok = await self._check_ffmpeg()
+        dj_count = len(self._dj_playlist)
+        print(
+            f"[startup] YouTube cookies: {'found ✅' if os.path.exists(YT_COOKIES_FILE) else 'none — may hit bot-check errors'}",
+            flush=True,
+        )
+
+        # Needed so !bot / !setbot can move the bot itself around the room
+        self._bot_user_id = getattr(session_metadata, "user_id", None)
+        if not self._bot_user_id:
+            print(
+                "⚠️  Couldn't read the bot's own user_id from session_metadata — "
+                "!bot / !setbot won't be able to move the bot. Check the installed "
+                "highrise SDK's SessionMetadata fields if this happens.",
+                flush=True,
+            )
+
+        if not self._owners:
+            print(
+                "⚠️  No owners configured — !setroom and !addowner/!addmod are "
+                "unusable until you add your Highrise username to OWNER_USERNAMES "
+                "in the CONFIG section (then restart once to seed it).",
+                flush=True,
+            )
+        if ok:
+            print(f"✅ Ready in room {room}. DJ playlist: {dj_count} tracks.", flush=True)
+            await self.highrise.chat(
+                card(
+                    "MUSIC BOT ONLINE",
+                    "♪ Streaming is ready to go.",
+                    f"♪ DJ playlist: {dj_count} track(s).",
+                    "♪ Type !help to see every command.",
+                )
+            )
+            self._ensure_stream_running()
+        else:
+            print("❌ ffmpeg NOT found.", flush=True)
+            await self.highrise.chat(warn("Bot online, but ffmpeg is missing — check the console."))
+
+    def _ensure_stream_running(self) -> None:
+        """Kick off the stream loop if it isn't already running and there's
+        something to play (live queue, or DJ playlist with AutoDJ enabled)."""
+        already_running = self._stream_task and not self._stream_task.done()
+        if already_running:
+            return
+        if self.queue or (self._autodj_enabled and self._dj_playlist):
+            self._stream_task = asyncio.create_task(self._stream_loop())
+
+    async def _check_ffmpeg(self) -> bool:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-version",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await proc.wait()
+            return proc.returncode == 0
+        except FileNotFoundError:
+            return False
+
+    # ---------------------------------------------------------------- #
+    #  Position tracking (for !bot / !setbot)                            #
+    # ---------------------------------------------------------------- #
+
+    async def on_user_join(self, user: User, position) -> None:
+        self._user_positions[user.username] = position
+
+    async def on_user_move(self, user: User, position) -> None:
+        self._user_positions[user.username] = position
+
+    async def on_user_leave(self, user: User) -> None:
+        self._user_positions.pop(user.username, None)
+
+    async def _find_user_position(self, username: str):
+        """Last known position from the join/move hooks, falling back to
+        a fresh room-users lookup if we don't have one cached yet."""
+        cached = self._user_positions.get(username)
+        if cached is not None:
+            return cached
+        try:
+            room_users = await self.highrise.get_room_users()
+        except Exception as exc:
+            print(f"[bot] get_room_users failed: {exc}", flush=True)
+            return None
+        entries = getattr(room_users, "content", room_users)
+        for entry in entries or []:
+            try:
+                u, pos = entry
+            except (TypeError, ValueError):
+                continue
+            if u.username.lower() == username.lower():
+                self._user_positions[u.username] = pos
+                return pos
+        return None
+
+    async def _move_bot_to(self, position) -> bool:
+        """Move the bot itself to a Position. Tries teleport first (moves
+        any user by id, including the bot's own id), then falls back to
+        walk_to in case teleport isn't available on the installed SDK."""
+        if self._bot_user_id:
+            try:
+                await self.highrise.teleport(self._bot_user_id, position)
+                return True
+            except AttributeError:
+                pass
+            except Exception as exc:
+                print(f"[bot] teleport failed: {exc}", flush=True)
+        try:
+            await self.highrise.walk_to(position)
+            return True
+        except AttributeError:
+            print(
+                "[bot] Neither teleport() nor walk_to() worked — check the "
+                "installed highrise SDK for the right method name.",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[bot] walk_to failed: {exc}", flush=True)
+        return False
+
+    # ---------------------------------------------------------------- #
+    #  Chat router                                                       #
+    # ---------------------------------------------------------------- #
+
+    async def on_chat(self, user: User, message: str) -> None:
+        if not message.startswith("!"):
+            return
+        parts = message[1:].strip().split(maxsplit=1)
+        cmd = parts[0].lower() if parts else ""
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        try:
+            if   cmd in ("play", "p"):    await self._cmd_play(user, arg)
+            elif cmd in ("queue", "q"):   await self._cmd_queue()
+            elif cmd == "np":             await self._cmd_np()
+            elif cmd == "skip":           await self._cmd_skip(user)
+            elif cmd == "clear":          await self._cmd_clear(user)
+            elif cmd == "addpl":          await self._cmd_addpl(user, arg)
+            elif cmd == "djlist":         await self._cmd_djlist()
+            elif cmd == "removepl":       await self._cmd_removepl(user, arg)
+            elif cmd == "setroom":        await self._cmd_setroom(user, arg)
+            elif cmd == "autodj":         await self._cmd_autodj(user, arg)
+            elif cmd == "emote":          await self._cmd_emote(user, arg)
+            elif cmd == "emotes":         await self._cmd_emotes(arg)
+            elif cmd == "loop":           await self._cmd_loop(user, arg)
+            elif cmd in ("bot", "setbot"): await self._cmd_bot(user, arg)
+            elif cmd == "addowner":       await self._cmd_addowner(user, arg)
+            elif cmd == "removeowner":    await self._cmd_removeowner(user, arg)
+            elif cmd == "addmod":         await self._cmd_addmod(user, arg)
+            elif cmd == "removemod":      await self._cmd_removemod(user, arg)
+            elif cmd == "help":
+                await self.highrise.chat(
+                    f"✦ COMMANDS ✦\n{DIVIDER}\n"
+                    "♪ Music\n"
+                    "  !play <song> · !queue · !np · !skip · !clear\n"
+                    "  !addpl <song> / !addpl · !djlist · !removepl <#>\n"
+                    "  !autodj on|off\n"
+                    "🎭 Emotes\n"
+                    "  !emote <name> · !emotes · !loop <name> · !loop off\n"
+                    "🤖 Bot\n"
+                    "  !bot / !setbot [user]\n"
+                    "👑 Admin (owner only)\n"
+                    "  !setroom <id>\n"
+                    "  !addowner / !removeowner <user>\n"
+                    "  !addmod / !removemod <user>"
+                )
+        except Exception as exc:
+            print(f"[on_chat] Error in !{cmd}: {exc}", flush=True)
+            import traceback; traceback.print_exc()
+
+    def _is_mod(self, user: User) -> bool:
+        return not self._mods or user.username in self._mods or self._is_owner(user)
+
+    def _is_owner(self, user: User) -> bool:
+        return user.username in self._owners
+
+    # ---------------------------------------------------------------- #
+    #  Live queue commands                                               #
+    # ---------------------------------------------------------------- #
+
+    async def _cmd_play(self, user: User, query: str) -> None:
+        if not query:
+            await self.highrise.chat(f"@{user.username} → !play <song name>")
+            return
+        if len(self.queue) >= MAX_QUEUE_SIZE:
+            await self.highrise.chat(warn("Queue is full!"))
+            return
+
+        await self.highrise.chat(f"🔎 Searching \"{query}\"...")
+        result = await asyncio.get_event_loop().run_in_executor(None, yt_fetch, query)
+        if not result:
+            await self.highrise.chat(err(f"@{user.username}, couldn't find that."))
+            return
+
+        track = Track(
+            title=result["title"],
+            audio_url=result["audio_url"],
+            yt_url=result["yt_url"],
+            requested_by=user.username,
+        )
+
+        if not (self._stream_task and not self._stream_task.done()):
+            self.now_playing = track
+            await self.highrise.chat(
+                card("NOW PLAYING", track.title, f"requested by @{user.username}")
+            )
+            self._stream_task = asyncio.create_task(self._stream_loop())
+        else:
+            self.queue.append(track)
+            await self.highrise.chat(
+                ok(f"Queued #{len(self.queue)} — {track.title} (by @{user.username})")
+            )
+
+    async def _cmd_queue(self) -> None:
+        if not self.now_playing and not self.queue:
+            msg = "Live queue is empty."
+            if self._dj_playlist:
+                msg += f"\n♪ DJ playlist has {len(self._dj_playlist)} track(s) on rotation."
+            await self.highrise.chat(msg)
+            return
+        lines = []
+        if self.now_playing:
+            lines.append(f"▶ {self.now_playing.title} — @{self.now_playing.requested_by}")
+        for i, t in enumerate(list(self.queue)[:5], 1):
+            lines.append(f"  {i}. {t.title} — @{t.requested_by}")
+        if len(self.queue) > 5:
+            lines.append(f"  … and {len(self.queue) - 5} more")
+        await self.highrise.chat(f"✦ QUEUE ✦\n{DIVIDER}\n" + "\n".join(lines))
+
+    async def _cmd_np(self) -> None:
+        if self.now_playing:
+            await self.highrise.chat(
+                card("NOW PLAYING", self.now_playing.title, self.now_playing.yt_url)
+            )
+        else:
+            await self.highrise.chat("Nothing playing. Try !play <song>!")
+
+    async def _cmd_skip(self, user: User) -> None:
+        if not self._is_mod(user):
+            await self.highrise.chat(err("Only mods can skip."))
+            return
+        await self._stop_stream()
+
+        if self.queue:
+            # Live request next
+            self.now_playing = self.queue.popleft()
+            await self.highrise.chat(
+                card(
+                    "SKIPPED ⏭",
+                    self.now_playing.title,
+                    f"requested by @{self.now_playing.requested_by}",
+                )
+            )
+            self._stream_task = asyncio.create_task(self._stream_loop())
+
+        elif self._autodj_enabled and self._dj_playlist:
+            # Fall through to next DJ playlist track
+            entry = self._dj_playlist[self._dj_index % len(self._dj_playlist)]
+            self._dj_index += 1
+            await self.highrise.chat(card("SKIPPED ⏭", f"Up next: {entry['title']}"))
+            fresh = await asyncio.get_event_loop().run_in_executor(
+                None, yt_refresh_url, entry["yt_url"]
+            )
+            if fresh:
+                self.now_playing = Track(
+                    title=entry["title"],
+                    audio_url=fresh,
+                    yt_url=entry["yt_url"],
+                    requested_by="AutoDJ",
+                )
+                self._stream_task = asyncio.create_task(self._stream_loop())
+            else:
+                self.now_playing = None
+                await self.highrise.chat(warn(f"Couldn't load {entry['title']}, try !skip again."))
+
+        else:
+            self.now_playing = None
+            await self.highrise.chat("⏭ Skipped — nothing left in queue or playlist.")
+
+    async def _cmd_clear(self, user: User) -> None:
+        if not self._is_mod(user):
+            await self.highrise.chat(err("Only mods can clear the queue."))
+            return
+        self.queue.clear()
+        await self._stop_stream()
+        self.now_playing = None
+        if self._autodj_enabled and self._dj_playlist:
+            await self.highrise.chat(ok("Live queue cleared — resuming DJ playlist."))
+            self._ensure_stream_running()
+        else:
+            await self.highrise.chat(ok("Live queue cleared."))
+
+    # ---------------------------------------------------------------- #
+    #  DJ playlist commands                                              #
+    # ---------------------------------------------------------------- #
+
+    async def _cmd_addpl(self, user: User, query: str) -> None:
+        if not query:
+            # No search term given — add whatever's currently playing.
+            if not self.now_playing:
+                await self.highrise.chat(
+                    f"@{user.username} → !addpl <song name> "
+                    "(or just !addpl with no song to add the current track)"
+                )
+                return
+
+            # Avoid duplicating the same yt_url back-to-back.
+            if any(t["yt_url"] == self.now_playing.yt_url for t in self._dj_playlist):
+                await self.highrise.chat(warn(f"\"{self.now_playing.title}\" is already in the DJ playlist."))
+                return
+
+            entry = {
+                "title": self.now_playing.title,
+                "yt_url": self.now_playing.yt_url,
+                "added_by": user.username,
+            }
+            self._dj_playlist.append(entry)
+            save_dj_playlist(self._dj_playlist)
+            await self.highrise.chat(
+                ok(f"Added to playlist #{len(self._dj_playlist)} — {entry['title']} (by @{user.username})")
+            )
+            return
+
+        await self.highrise.chat(f"🔎 Finding \"{query}\" for the DJ playlist...")
+        result = await asyncio.get_event_loop().run_in_executor(None, yt_fetch, query)
+        if not result:
+            await self.highrise.chat(err(f"@{user.username}, couldn't find that."))
+            return
+
+        entry = {
+            "title": result["title"],
+            "yt_url": result["yt_url"],
+            "added_by": user.username,
+        }
+        self._dj_playlist.append(entry)
+        save_dj_playlist(self._dj_playlist)
+
+        await self.highrise.chat(
+            ok(f"Added to playlist #{len(self._dj_playlist)} — {entry['title']} (by @{user.username})")
+        )
+
+        # Auto-start streaming from the playlist if nothing is playing right now
+        if not (self._stream_task and not self._stream_task.done()):
+            # Point DJ index at the track we just added
+            self._dj_index = len(self._dj_playlist) - 1
+            fresh = await asyncio.get_event_loop().run_in_executor(
+                None, yt_refresh_url, entry["yt_url"]
+            )
+            if fresh:
+                self.now_playing = Track(
+                    title=entry["title"],
+                    audio_url=fresh,
+                    yt_url=entry["yt_url"],
+                    requested_by="AutoDJ",
+                )
+                self._dj_index = len(self._dj_playlist)  # continue after this track
+                await self.highrise.chat(card("NOW PLAYING", entry["title"], "from the DJ playlist"))
+                self._stream_task = asyncio.create_task(self._stream_loop())
+            else:
+                await self.highrise.chat(warn("Couldn't fetch audio for that track right now."))
+
+    async def _cmd_autodj(self, user: User, arg: str) -> None:
+        if not self._is_mod(user):
+            await self.highrise.chat(err("Only mods can change AutoDJ mode."))
+            return
+
+        choice = arg.strip().lower()
+        if choice not in ("on", "off"):
+            state = "ON 🎶" if self._autodj_enabled else "OFF 🔇"
+            await self.highrise.chat(
+                f"✦ AUTODJ: {state} ✦\n{DIVIDER}\n"
+                "!autodj on — playlist fills silence between requests\n"
+                "!autodj off — only play what's requested"
+            )
+            return
+
+        enabling = choice == "on"
+        self._autodj_enabled = enabling
+        save_autodj_enabled(enabling)
+
+        if enabling:
+            await self.highrise.chat(ok("AutoDJ ON — the playlist fills in whenever there's no live request."))
+            self._ensure_stream_running()
+        else:
+            await self.highrise.chat(ok("AutoDJ OFF — only !play requests will stream now."))
+            # If a DJ-sourced track is currently playing, stop it right away.
+            # Leave a live-requested track alone so it finishes naturally.
+            if self.now_playing and self.now_playing.requested_by == "AutoDJ" and not self.queue:
+                await self._stop_stream()
+                self.now_playing = None
+                await self.highrise.chat("⏹ Stopped DJ track — quiet until the next !play.")
+
+    async def _cmd_emote(self, user: User, arg: str) -> None:
+        name = arg.strip().lower()
+        if not name:
+            await self.highrise.chat(
+                f"@{user.username} → !emote <name> (see !emotes for the list)"
+            )
+            return
+
+        emote_id = EMOTES.get(name)
+        if not emote_id:
+            await self.highrise.chat(err(f"@{user.username}, unknown emote '{name}'. Try !emotes."))
+            return
+
+        now = asyncio.get_event_loop().time()
+        if now - self._last_emote_at < EMOTE_COOLDOWN_SECONDS:
+            await self.highrise.chat("✋ Slow down — wait a sec before the next emote.")
+            return
+        self._last_emote_at = now
+
+        try:
+            await self.highrise.send_emote(emote_id, user.id)
+        except Exception as exc:
+            # Some emotes may not accept a target — retry untargeted before giving up.
+            print(f"[emote] Targeted send failed for '{emote_id}': {exc}", flush=True)
+            try:
+                await self.highrise.send_emote(emote_id)
+            except Exception as exc2:
+                print(f"[emote] Failed to send '{emote_id}': {exc2}", flush=True)
+                await self.highrise.chat(err(f"Couldn't perform '{name}' — the bot may not own that emote."))
+                return
+
+        await self.highrise.chat(f"🎭 @{user.username} → {name}!")
+
+    async def _cmd_loop(self, user: User, arg: str) -> None:
+        if not self._is_mod(user):
+            await self.highrise.chat(err("Only mods can start/stop emote loops."))
+            return
+
+        choice = arg.strip().lower()
+
+        if not choice:
+            if self._emote_loop_task and not self._emote_loop_task.done():
+                await self.highrise.chat(f"🔁 Currently looping: {self._emote_loop_name}. !loop off to stop.")
+            else:
+                await self.highrise.chat("No emote loop running. Usage: !loop <emote name> / !loop off")
+            return
+
+        if choice in ("off", "stop", "end"):
+            if self._emote_loop_task and not self._emote_loop_task.done():
+                stopped = self._emote_loop_name
+                await self._stop_emote_loop()
+                await self.highrise.chat(ok(f"Stopped emote loop: {stopped}"))
+            else:
+                await self.highrise.chat("No emote loop is running.")
+            return
+
+        emote_id = EMOTES.get(choice)
+        if not emote_id:
+            await self.highrise.chat(err(f"@{user.username}, unknown emote '{choice}'. Try !emotes."))
+            return
+
+        await self._stop_emote_loop()  # replace any loop already running
+        self._emote_loop_name = choice
+        self._emote_loop_task = asyncio.create_task(
+            self._emote_loop(emote_id, choice, user.id)
+        )
+        await self.highrise.chat(f"🔁 Looping '{choice}' — !loop off to stop.")
+
+    async def _emote_loop(self, emote_id: str, name: str, user_id: str) -> None:
+        """Re-sends the emote every few seconds forever, since most emotes
+        play once and return to idle rather than looping on their own."""
+        try:
+            while True:
+                try:
+                    await self.highrise.send_emote(emote_id, user_id)
+                except Exception:
+                    # Some emotes don't accept a target — retry untargeted.
+                    try:
+                        await self.highrise.send_emote(emote_id)
+                    except Exception as exc:
+                        print(f"[loop] Failed to send '{emote_id}': {exc}", flush=True)
+                await asyncio.sleep(LOOP_EMOTE_INTERVAL_SECONDS)
+        except asyncio.CancelledError:
+            pass
+
+    async def _stop_emote_loop(self) -> None:
+        if self._emote_loop_task and not self._emote_loop_task.done():
+            self._emote_loop_task.cancel()
+            try:
+                await self._emote_loop_task
+            except asyncio.CancelledError:
+                pass
+        self._emote_loop_task = None
+        self._emote_loop_name = None
+
+    async def _cmd_emotes(self, arg: str = "") -> None:
+        names = sorted(EMOTES.keys())
+        row_size = 8
+        rows = [", ".join(names[i:i + row_size]) for i in range(0, len(names), row_size)]
+
+        # Highrise chat bubbles have a practical length limit, so send this
+        # as several sequential messages rather than one giant block.
+        chunk_size = 6  # rows per chat message
+        await self.highrise.chat(f"✦ {len(names)} EMOTES ✦\n{DIVIDER}\nuse !emote <name>")
+        for i in range(0, len(rows), chunk_size):
+            await self.highrise.chat("\n".join(rows[i:i + chunk_size]))
+            await asyncio.sleep(0.4)  # avoid rate-limit / flooding the room
+
+    async def _cmd_djlist(self) -> None:
+        if not self._dj_playlist:
+            await self.highrise.chat("DJ playlist is empty. Use !addpl <song> to add tracks!")
+            return
+        lines = []
+        for i, t in enumerate(self._dj_playlist[:8], 1):
+            lines.append(f"{i}. {t['title']}")
+        if len(self._dj_playlist) > 8:
+            lines.append(f"… and {len(self._dj_playlist) - 8} more")
+        await self.highrise.chat(
+            f"✦ DJ PLAYLIST ({len(self._dj_playlist)}) ✦\n{DIVIDER}\n" + "\n".join(lines)
+        )
+
+    async def _cmd_removepl(self, user: User, arg: str) -> None:
+        if not self._is_mod(user):
+            await self.highrise.chat(err("Only mods can remove DJ tracks."))
+            return
+        if not arg.isdigit():
+            await self.highrise.chat("Usage: !removepl <number> (use !djlist to see numbers)")
+            return
+        idx = int(arg) - 1
+        if idx < 0 or idx >= len(self._dj_playlist):
+            await self.highrise.chat(err(f"No track #{arg} in the DJ playlist."))
+            return
+        removed = self._dj_playlist.pop(idx)
+        # Keep DJ index in bounds after removal
+        if self._dj_index >= len(self._dj_playlist) and self._dj_playlist:
+            self._dj_index = 0
+        save_dj_playlist(self._dj_playlist)
+        await self.highrise.chat(ok(f"Removed from DJ playlist: {removed['title']}"))
+
+    # ---------------------------------------------------------------- #
+    #  !setroom                                                          #
+    # ---------------------------------------------------------------- #
+
+    async def _cmd_setroom(self, user: User, room_id: str) -> None:
+        if not self._is_owner(user):
+            await self.highrise.chat(err("Only the bot owner can use !setroom."))
+            return
+        if not room_id:
+            await self.highrise.chat(f"Current room: {load_room_id()}\nUsage: !setroom <room_id>")
+            return
+        await self._stop_stream()
+        save_room_id(room_id.strip())
+        print(f"[setroom] Switching to: {room_id}", flush=True)
+        await self.highrise.chat(f"📡 Moving to room {room_id}... brb!")
+        await asyncio.sleep(1)
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+
+    # ---------------------------------------------------------------- #
+    #  !bot / !setbot                                                     #
+    # ---------------------------------------------------------------- #
+
+    async def _cmd_bot(self, user: User, arg: str) -> None:
+        if not self._is_mod(user):
+            await self.highrise.chat(err("Only mods/owners can move the bot."))
+            return
+
+        target_username = arg.strip().lstrip("@") if arg.strip() else user.username
+        position = await self._find_user_position(target_username)
+        if position is None:
+            await self.highrise.chat(err(f"Couldn't find @{target_username} in the room."))
+            return
+
+        moved = await self._move_bot_to(position)
+        if moved:
+            await self.highrise.chat(f"🤖 On my way, @{target_username}!")
+        else:
+            await self.highrise.chat(warn("Couldn't move the bot there — check console."))
+
+    # ---------------------------------------------------------------- #
+    #  Owner / mod management                                            #
+    # ---------------------------------------------------------------- #
+
+    async def _cmd_addowner(self, user: User, arg: str) -> None:
+        if not self._is_owner(user):
+            await self.highrise.chat(err("Only owners can add owners."))
+            return
+        name = arg.strip().lstrip("@")
+        if not name:
+            await self.highrise.chat("Usage: !addowner <username>")
+            return
+        if name in self._owners:
+            await self.highrise.chat(f"@{name} is already an owner.")
+            return
+        self._owners.add(name)
+        save_owners(self._owners)
+        await self.highrise.chat(ok(f"👑 @{name} is now an owner."))
+
+    async def _cmd_removeowner(self, user: User, arg: str) -> None:
+        if not self._is_owner(user):
+            await self.highrise.chat(err("Only owners can remove owners."))
+            return
+        name = arg.strip().lstrip("@")
+        if not name:
+            await self.highrise.chat("Usage: !removeowner <username>")
+            return
+        if name not in self._owners:
+            await self.highrise.chat(f"@{name} isn't an owner.")
+            return
+        self._owners.discard(name)
+        save_owners(self._owners)
+        await self.highrise.chat(ok(f"@{name} is no longer an owner."))
+
+    async def _cmd_addmod(self, user: User, arg: str) -> None:
+        if not self._is_owner(user):
+            await self.highrise.chat(err("Only owners can add moderators."))
+            return
+        name = arg.strip().lstrip("@")
+        if not name:
+            await self.highrise.chat("Usage: !addmod <username>")
+            return
+        if name in self._mods:
+            await self.highrise.chat(f"@{name} is already a mod.")
+            return
+        self._mods.add(name)
+        save_mods(self._mods)
+        await self.highrise.chat(ok(f"🛡 @{name} is now a moderator."))
+
+    async def _cmd_removemod(self, user: User, arg: str) -> None:
+        if not self._is_owner(user):
+            await self.highrise.chat(err("Only owners can remove moderators."))
+            return
+        name = arg.strip().lstrip("@")
+        if not name:
+            await self.highrise.chat("Usage: !removemod <username>")
+            return
+        if name not in self._mods:
+            await self.highrise.chat(f"@{name} isn't a mod.")
+            return
+        self._mods.discard(name)
+        save_mods(self._mods)
+        await self.highrise.chat(ok(f"@{name} is no longer a moderator."))
+
+    # ---------------------------------------------------------------- #
+    #  Streaming engine                                                  #
+    # ---------------------------------------------------------------- #
+
+    async def _stream_loop(self) -> None:
+        """
+        Plays the live request queue first.
+        When it empties, falls back to the DJ playlist on rotation.
+        Stops only when both are empty.
+        """
+        restart = False
+        consecutive_failures = 0
+        MAX_CONSECUTIVE_FAILURES = 5
+        try:
+            while True:
+                if self.now_playing:
+                    success = await self._stream_track(self.now_playing)
+                    if not success:
+                        consecutive_failures += 1
+                        await self.highrise.chat(warn(f"Stream failed: {self.now_playing.title}"))
+                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                            await self.highrise.chat(warn("Too many failures in a row — pausing AutoDJ for 60s."))
+                            await asyncio.sleep(60)
+                            consecutive_failures = 0
+                    else:
+                        consecutive_failures = 0
+
+                # Advance to next track
+                if self.queue:
+                    # Live request takes priority
+                    self.now_playing = self.queue.popleft()
+                    await self.highrise.chat(
+                        card("UP NEXT", self.now_playing.title, f"requested by @{self.now_playing.requested_by}")
+                    )
+                elif self._autodj_enabled and self._dj_playlist:
+                    # Fall back to DJ playlist
+                    entry = self._dj_playlist[self._dj_index % len(self._dj_playlist)]
+                    self._dj_index += 1
+                    await self.highrise.chat(card("DJ MODE", entry["title"]))
+                    # Re-fetch a fresh stream URL from the permanent YT link
+                    print(f"[dj] Fetching fresh URL for: {entry['title']}", flush=True)
+                    loop = asyncio.get_event_loop()
+                    fresh = await loop.run_in_executor(
+                        None, yt_refresh_url, entry["yt_url"]
+                    )
+                    if not fresh:
+                        await self.highrise.chat(warn(f"Couldn't refresh: {entry['title']} — skipping"))
+                        print(f"[dj_refresh_failed] Couldn't refresh: {entry['title']} — skipping", flush=True)
+                        self.now_playing = None
+                        continue
+                    self.now_playing = Track(
+                        title=entry["title"],
+                        audio_url=fresh,
+                        yt_url=entry["yt_url"],
+                        requested_by="AutoDJ",
+                    )
+                else:
+                    # Nothing left anywhere
+                    self.now_playing = None
+                    await self.highrise.chat(ok("Queue finished. Use !play <song> or !addpl to add tracks!"))
+                    break
+
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            print(f"[stream_loop] Error: {exc}", flush=True)
+            self.now_playing = None
+            # Self-heal: if there's still a DJ playlist to fall back on,
+            # restart the loop after a short delay instead of going silent.
+            restart = self._autodj_enabled and bool(self._dj_playlist)
+        finally:
+            self._stream_task = None
+
+        if restart:
+            await asyncio.sleep(3)
+            self._ensure_stream_running()
+
+    async def _stream_track(self, track: Track) -> bool:
+        """
+        Runs yt-dlp | ffmpeg as a shell pipe so YouTube auth headers are
+        handled by yt-dlp and the audio flows straight into ffmpeg → Zeno.
+        """
+        import shlex
+
+        icecast_url = (
+            f"icecast://source:{ZENO_PASSWORD}"
+            f"@{ZENO_HOST}:{ZENO_PORT}/{ZENO_MOUNT}"
+        )
+
+        cookies_flag = f"--cookies {shlex.quote(YT_COOKIES_FILE)} " if os.path.exists(YT_COOKIES_FILE) else ""
+        shell_cmd = (
+            f"yt-dlp -q --no-playlist -f bestaudio "
+            f"{cookies_flag}"
+            f"-o - {shlex.quote(track.yt_url)} "
+            f"| ffmpeg -re -i pipe:0 -vn "
+            f"-c:a libmp3lame -b:a {STREAM_BITRATE} -ar 44100 "
+            f"-f mp3 -content_type audio/mpeg "
+            f"-ice_name {shlex.quote(track.title)} "
+            f"{shlex.quote(icecast_url)}"
+        )
+
+        print(f"\n[stream] Starting : {track.title}", flush=True)
+        print(f"[stream] Target   : {ZENO_HOST}:{ZENO_PORT}/{ZENO_MOUNT}", flush=True)
+
+        try:
+            self._ffmpeg_proc = await asyncio.create_subprocess_shell(
+                shell_cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,  # puts shell+children in own process group
+            )
+
+            _, stderr_bytes = await self._ffmpeg_proc.communicate()
+            rc = self._ffmpeg_proc.returncode
+
+            # rc=None or 0 = clean finish; signal 15 (SIGTERM) = intentional skip
+            if rc not in (0, None, -15):
+                tail = "\n".join(
+                    stderr_bytes.decode(errors="replace").strip().splitlines()[-20:]
+                )
+                print(f"[stream] ffmpeg exited {rc}:\n{tail}", flush=True)
+                return False
+
+            print(f"[stream] Finished : {track.title}", flush=True)
+            return True
+
+        except FileNotFoundError as exc:
+            print(f"[stream] ERROR: {exc} not found!", flush=True)
+            return False
+        except asyncio.CancelledError:
+            if self._ffmpeg_proc and self._ffmpeg_proc.returncode is None:
+                self._ffmpeg_proc.terminate()
+                await asyncio.shield(self._ffmpeg_proc.wait())
+            raise
+        except Exception as exc:
+            print(f"[stream] Error: {exc}", flush=True)
+            return False
+        finally:
+            self._ffmpeg_proc = None
+
+    async def _stop_stream(self) -> None:
+        if self._ffmpeg_proc and self._ffmpeg_proc.returncode is None:
+            try:
+                # Kill the entire process group (shell + yt-dlp + ffmpeg children)
+                os.killpg(os.getpgid(self._ffmpeg_proc.pid), signal.SIGTERM)
+                await asyncio.wait_for(self._ffmpeg_proc.wait(), timeout=3)
+            except Exception:
+                try:
+                    self._ffmpeg_proc.kill()
+                except Exception:
+                    pass
+        if self._stream_task and not self._stream_task.done():
+            self._stream_task.cancel()
+            try:
+                await self._stream_task
+            except asyncio.CancelledError:
+                pass
+        self._stream_task = None
+
+
+# ---------------------------------------------------------------------- #
+
+async def _run_forever(definitions) -> None:
+    """
+    Keeps the bot connected 24/7. highrise's main() runs (and blocks)
+    for as long as the websocket session is alive; if it disconnects
+    (network blip, Highrise server restart, etc.) main() returns or
+    raises. Either way we log it and reconnect with backoff instead
+    of letting the process die.
+    """
+    delay = RECONNECT_MIN_DELAY
+    while True:
+        connected_at = asyncio.get_event_loop().time()
+        try:
+            print("[connect] Connecting to Highrise...", flush=True)
+            await main(definitions)
+            print("[connect] Session ended (disconnected).", flush=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[connect] Disconnected: {exc!r}", flush=True)
+
+        # If we were connected for a while, this was probably a one-off
+        # blip rather than something persistently wrong — reset backoff.
+        uptime = asyncio.get_event_loop().time() - connected_at
+        if uptime >= RECONNECT_RESET_AFTER:
+            delay = RECONNECT_MIN_DELAY
+
+        print(f"[connect] Reconnecting in {delay}s...", flush=True)
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, RECONNECT_MAX_DELAY)
+
+
+if __name__ == "__main__":
+    active_room = load_room_id()
+    print(f"[startup] Connecting to room: {active_room}", flush=True)
+    # Reuse the SAME bot instance across reconnects so the live queue,
+    # DJ playlist, and any in-flight stream survive a websocket drop —
+    # only the Highrise chat connection is being re-established, the
+    # audio stream to Zeno keeps running independently in the background.
+    bot = MusicBot()
+    definitions = [BotDefinition(bot, active_room, API_TOKEN)]
+    try:
+        arun(_run_forever(definitions))
+    except KeyboardInterrupt:
+        print("[shutdown] Stopped by user.", flush=True)
